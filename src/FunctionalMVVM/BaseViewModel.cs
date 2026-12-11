@@ -34,6 +34,7 @@ using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using System.Threading.Tasks;
 using FunctionalMVVM.Extensions;
 
 namespace FunctionalMVVM
@@ -432,6 +433,49 @@ namespace FunctionalMVVM
 			}
 			return (ActionCommand<T>)command;
 		}
+
+		/// <summary>
+		/// Version of the Command method for an async method: <c>public AsyncCommand Save => Command(SaveAsync);</c>
+		/// The command can't be used while a run of it is still going.
+		/// </summary>
+		/// <param name="execute">What the command does.</param>
+		/// <param name="canExecute">Says whether the command can be used at the moment. Leave it out for a command that always can.</param>
+		/// <param name="allowConcurrent">True for a command that stays usable while a run of it is still going, a Stop button for instance.</param>
+		/// <param name="memberName"></param>
+		protected AsyncCommand Command(Func<Task> execute, Func<bool> canExecute = null, bool allowConcurrent = false, [CallerMemberName] string memberName = null)
+		{
+			object command;
+			if (_commands == null)
+				_commands = new Dictionary<string, object>();
+			if (!_commands.TryGetValue(memberName, out command))
+			{
+				command = new AsyncCommand(execute, canExecute, allowConcurrent);
+				_commands[memberName] = command;
+			}
+			return (AsyncCommand)command;
+		}
+
+		/// <summary>
+		/// Version of the Command method for an async method that takes the command's parameter:
+		/// <c>public AsyncCommand&lt;string&gt; Open => Command&lt;string&gt;(OpenAsync);</c>
+		/// </summary>
+		/// <param name="execute">What the command does with its parameter.</param>
+		/// <param name="canExecute">Says whether the command can be used at the moment with a given parameter. Leave it out for a command that always can.</param>
+		/// <param name="allowConcurrent">True for a command that stays usable while a run of it is still going.</param>
+		/// <param name="memberName"></param>
+		protected AsyncCommand<T> Command<T>(Func<T, Task> execute, Func<T, bool> canExecute = null, bool allowConcurrent = false, [CallerMemberName] string memberName = null)
+		{
+			object command;
+			if (_commands == null)
+				_commands = new Dictionary<string, object>();
+			if (!_commands.TryGetValue(memberName, out command))
+			{
+				command = new AsyncCommand<T>(execute, canExecute, allowConcurrent);
+				_commands[memberName] = command;
+			}
+			return (AsyncCommand<T>)command;
+		}
+
 		private void NotifyChanged(string memberName)
 		{
 			_propertyChanged?.Invoke(this, new PropertyChangedEventArgs(memberName));

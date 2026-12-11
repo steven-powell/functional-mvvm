@@ -239,6 +239,17 @@ The classes can be used on their own as well, `Save = new ActionCommand(DoSave);
 
 An ActionCommand<T> converts the parameter it's given when it isn't a T already, so `CommandParameter="5"` in XAML, which arrives as a string, works for an ActionCommand<int>. No parameter at all is passed on as the default value of T. A parameter that can't be converted makes CanExecute false.
 
+### Async commands
+Give Command a method that returns a Task and it makes an AsyncCommand, or an AsyncCommand<T> for one that takes the parameter:
+```cs
+public AsyncCommand Download => Command(DownloadAsync, () => IsOnline);
+public AsyncCommand<string> Open => Command<string>(OpenAsync);
+public AsyncCommand Stop => Command(StopAsync, allowConcurrent: true);
+```
+While a run is still going the command can't be used, so a button bound to it is disabled and a second press doesn't start the work twice. `allowConcurrent: true` turns that off, for a command like Stop that has to stay pressable. IsRunning is true during a run and raises PropertyChanged, so a progress indicator can bind to `Download.IsRunning`.
+
+An exception from the method is thrown on the thread the command was invoked from, which for a button is the UI thread, as one from an ordinary command would be. Calling `ExecuteAsync()` yourself returns the task instead, so the exception goes to whoever awaits it. The classes can be used on their own too, `new AsyncCommand(DownloadAsync)`.
+
 ## Validation
 BaseViewModel implements INotifyDataErrorInfo. Validation rules are functions that return an error (a message or any other object), or null when the state is valid:
 ```cs

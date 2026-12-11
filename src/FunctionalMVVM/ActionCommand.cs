@@ -105,7 +105,7 @@ namespace FunctionalMVVM
 			Execute(value);
 		}
 
-		private static bool TryConvert(object parameter, out T value)
+		internal static bool TryConvert(object parameter, out T value)
 		{
 			if (parameter is T typed)
 			{
