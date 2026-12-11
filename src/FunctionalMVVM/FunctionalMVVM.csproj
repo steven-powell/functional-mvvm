@@ -4,4 +4,22 @@
     <TargetFramework>netstandard2.0</TargetFramework>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <PackageId>FunctionalMVVM</PackageId>
+    <Version>2.0.0</Version>
+    <Authors>Steven Leonard Powell</Authors>
+    <Description>A better way to create classes implementing INotifyPropertyChanged.</Description>
+    <PackageTags>MVVM;WPF;INotifyPropertyChanged</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/steven-powell/functional-mvvm</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/steven-powell/functional-mvvm</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
 </Project>
