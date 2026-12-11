@@ -84,7 +84,8 @@ namespace FunctionalMVVM
 		public void ValidateProperty(string name, Func<object> validationFunc)
 			=> Validate(CheckName(name), validationFunc);
 
-		private protected override void OnValueChanged(string memberName)
+		/// <inheritdoc/>
+		protected override void OnValueChanged(string memberName)
 		{
 			// bindings that go through the indexer, {Binding [FirstName]}, listen for this name. It can't say which property changed.
 			RaisePropertyChanged(IndexerName);

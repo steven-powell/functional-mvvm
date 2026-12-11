@@ -139,6 +139,8 @@ namespace FunctionalMVVM.Tests
 		public void DeferRecalculationRecalculatesOnceAtTheEnd()
 		{
 			var t = new Account();
+			// a calculated member isn't calculated, and doesn't listen to anything, until it's first read.
+			Assert.AreEqual("No invoices", t.Status);
 			var calculations = t.StatusCalculations;
 
 			using (BaseViewModel.DeferRecalculation())
@@ -183,6 +185,8 @@ namespace FunctionalMVVM.Tests
 		public void DeferRecalculationCanBeNested()
 		{
 			var t = new Contact();
+			// a calculated member isn't calculated, and doesn't listen to anything, until it's first read.
+			Assert.AreEqual(" ", t.FullName);
 			using (BaseViewModel.DeferRecalculation())
 			{
 				using (BaseViewModel.DeferRecalculation())

@@ -1,6 +1,9 @@
 # functional-mvvm
 Components to make MVVM more concise, easy and testable.
 
+## Name members with nameof
+Define, Compute and When each take the member they're about either by name, `nameof(FullName)`, or as an expression, `() => FullName`. Prefer the name. C# builds the expression again every time the line runs, which makes the expression forms several times slower to set up, and in a view model with hundreds of members or a list of thousands of rows that's the difference you notice. The expression forms are there for when the compile time checking described under "Type-checked definitions" is worth more than the speed.
+
 ## Example
 ```cs
 public class Invoice : BaseViewModel
@@ -76,7 +79,7 @@ Define(() => AllPaid, () => Invoices.Count > 0 && Invoices.All(inv => inv.IsPaid
 ```
 
 ## Functions with more than one statement
-A Define calculation has to be a single expression, because that's all C# can hand over in a form that can be searched for properties. Compute takes an ordinary function instead, with as many statements as it needs:
+A Define calculation has to be a single expression, because that's all C# can hand over in a form that can be searched for properties. C# also keeps some of its newer syntax out of such expressions: `switch`, `is` patterns and `?.` won't compile inside a Define. Compute takes an ordinary function instead, with as many statements as it needs:
 ```cs
 public string Status => Get("");
 
@@ -103,6 +106,29 @@ Compute finds what the function depends on by running it: every property read th
 
 Compute has the same forms as Define: the member by name or as an expression, and a third function to make it writable. It has its own name because C# can't choose between a function and an expression when both are offered for the same lambda.
 
+## When calculations run
+A Define or Compute member isn't calculated in the constructor. It's calculated the first time its value is needed, which is the first of:
+- the member being read, by a binding or by code, including another calculation that uses it
+- a writable member being assigned to
+- something subscribing to the view model's PropertyChanged event
+
+Until then it costs very little and listens to nothing, so a list of a thousand rows with ten calculated texts each only pays for the rows that are shown. Once it has been calculated it's kept up to date as its sources change.
+
+Subscribing to PropertyChanged calculates every member that's still waiting, so a listener is told about changes to members nobody has read. They're calculated before the handler is added, so it isn't sent their first values. On a view model that's already listened to, a new Define or Compute is calculated straight away.
+
+A calculation that reads something which can't be tracked, a field or an object that doesn't raise PropertyChanged, can be run again by hand:
+```cs
+public string Border => Get("");
+
+public TrainRow(Train train)
+{
+	Compute(() => Border, () => train.Colour + " border");
+}
+
+public void TrainColourChanged() => Recalculate(() => Border);
+```
+Recalculate takes the member as an expression or by name, is held back by DeferRecalculation like any other recalculation, and does nothing for a member that hasn't been calculated yet, since it will read the latest values when it is.
+
 ## Reacting to changes
 Define and Compute produce a value. When runs an action instead, each time the value of an expression changes:
 ```cs
@@ -115,6 +141,34 @@ public OrdersViewModel()
 ```
 The expression is tracked the way a Define expression is, and the action is passed the new value. It only runs when the value is different from last time, and not when the view model is created unless `runNow: true` is added. When returns an object to dispose to stop it early; disposing the view model stops it too.
 
+When the thing to react to is a single property of the view model itself, name it instead:
+```cs
+When(nameof(SelectedCustomer), () => LoadOrders(SelectedCustomer));
+When<Customer>(nameof(SelectedCustomer), customer => LoadOrders(customer));
+```
+This form builds and tracks nothing: the action is called when that property's value changes, whether it was Set or recalculated. It costs next to nothing to set up, so a view model can have hundreds of them. The second line is passed the new value, and has to be given the property's type. Unlike the expression form it isn't held back by DeferRecalculation.
+
+## Acting on a change
+Set returns true when the value changed, which is when PropertyChanged is raised:
+```cs
+public string Search
+{
+	get => Get("");
+	set { if (Set(value)) Refresh(); }
+}
+```
+The first Set of a property is compared with the default its getter had been returning, so setting a property to the value it already shows isn't a change, the first time or any other. Set finds that default by reading the property, which is why a property's getter shouldn't do anything but call Get.
+
+To act on changes to any member, override OnValueChanged. It's called after PropertyChanged has been raised for a member that was Set or recalculated:
+```cs
+protected override void OnValueChanged(string memberName)
+{
+	if (memberName != nameof(IsDirty))
+		IsDirty = true;
+}
+```
+A subclass of DynamicViewModel should call the base method, which is what keeps indexer bindings up to date.
+
 ## Batches of changes
 A calculated property is recalculated every time something it depends on changes, so setting a property on each of 500 items recalculates their total 500 times. DeferRecalculation holds that back until the batch is done:
 ```cs
@@ -124,7 +178,7 @@ using (BaseViewModel.DeferRecalculation())
 		invoice.IsPaid = true;
 }
 ```
-Everything that was affected, Define, Compute and When, runs once when the `using` block ends. Inside the block calculated properties keep the value they had before it. PropertyChanged for the properties being set is still raised as each one is set. It applies to the thread it's called on.
+Everything that was affected, Define, Compute and When, runs once when the `using` block ends. Inside the block calculated properties keep the value they had before it; one that's read for the first time inside the block is calculated there and then. PropertyChanged for the properties being set is still raised as each one is set. It applies to the thread it's called on.
 
 ## Threads
 A view model belongs to the thread it's created on. When that thread has a SynchronizationContext, which a WPF user interface thread does, a Set made on any other thread is carried out on the owning thread, and so are the validation, recalculation and events that follow from it. Set returns once that's done:
@@ -141,7 +195,7 @@ Things to know:
 - A view model created on a thread without a SynchronizationContext, a thread pool thread or a unit test for instance, behaves as it always did.
 
 ## Lifetime
-A view model listens to the objects its calculations depend on, but those objects don't keep it alive: it can be garbage collected as soon as nothing else refers to it, even if it depends on something that lives for the whole application. Calling Dispose is still the way to make it stop straight away, and is worth doing when a When has side effects that shouldn't carry on until the next garbage collection.
+A view model listens to the objects its calculations depend on, but those objects don't keep it alive: it can be garbage collected as soon as nothing else refers to it, even if it depends on something that lives for the whole application. Calling Dispose is still the way to make it stop straight away, and is worth doing when a When has side effects that shouldn't carry on until the next garbage collection. After Dispose calculated members keep the values they had. One that had never been read is calculated when it first is, and stays at that.
 
 ## Dynamic view models
 DynamicViewModel is a BaseViewModel whose properties don't have to be declared, like ExpandoObject. A property comes into being when it's first set, by name or as a member of a `dynamic`. A property that hasn't been set reads as null.
@@ -170,6 +224,20 @@ vm.ComputeProperty("Summary", () =>
 DynamicViewModel can also be used as a base class. Properties declared on the subclass work as normal, and the ones that use Get and Set can be reached by name as well.
 
 There's no compile time checking of names: setting a mistyped name creates a new property.
+
+## Commands
+ActionCommand is an ICommand that runs a method, and ActionCommand<T> one that passes the command's parameter to it. The Command method declares one in a line:
+```cs
+public ActionCommand Save => Command(DoSave, () => IsDirty);
+public ActionCommand<int> Remove => Command<int>(RemoveAt);
+
+public bool IsDirty { get => Get(false); set { if (Set(value)) Save.RaiseCanExecuteChanged(); } }
+```
+The command is made the first time the property is read and the same one is returned from then on. The second argument is optional and says whether the command can be used at the moment; call RaiseCanExecuteChanged when its answer changes. For a method that takes a parameter the type has to be given, `Command<int>`, since C# can't work it out from a method name.
+
+The classes can be used on their own as well, `Save = new ActionCommand(DoSave);`. An Action converts to an ActionCommand implicitly, and an Action<T> to an ActionCommand<T>, but only a value that's already an Action: C# won't apply the conversion to a method name or a lambda, so `ActionCommand Save = DoSave;` doesn't compile.
+
+An ActionCommand<T> converts the parameter it's given when it isn't a T already, so `CommandParameter="5"` in XAML, which arrives as a string, works for an ActionCommand<int>. No parameter at all is passed on as the default value of T. A parameter that can't be converted makes CanExecute false.
 
 ## Validation
 BaseViewModel implements INotifyDataErrorInfo. Validation rules are functions that return an error (a message or any other object), or null when the state is valid:
@@ -201,3 +269,6 @@ Here a change to `Basket`, to the basket's `Customer` or to the customer's `Firs
 - Fields can't notify, so assigning a new object to a field isn't seen. Changes inside the object the field holds are.
 - A chain stops at a method call or an indexer. For `GetCustomer().FirstName` nothing is tracked.
 - Inside a lambda, such as `Invoices.Sum(inv => inv.Customer.Discount)`, the items of the collection are tracked but objects reached through an item are not. A change to an invoice recalculates; a change to its customer's `Discount` doesn't.
+- The default given to Get is worked out on every read, before Get is called, even when the property has a value. Keep it to a constant; set anything that has to be looked up or built in the constructor instead.
+- The type of the default is the type Get returns. `public double Price => Get(0)` is a Get of an int, which works until a double is stored and then throws an InvalidCastException saying so. Write `Get(0.0)` or `Get<double>()`.
+- HasErrors is a public property, so a serializer that writes public properties will include it.

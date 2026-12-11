@@ -6,7 +6,7 @@
 
   <PropertyGroup>
     <PackageId>FunctionalMVVM</PackageId>
-    <Version>2.0.0</Version>
+    <Version>2.2.0</Version>
     <Authors>Steven Leonard Powell</Authors>
     <Description>A better way to create classes implementing INotifyPropertyChanged.</Description>
     <PackageTags>MVVM;WPF;INotifyPropertyChanged</PackageTags>

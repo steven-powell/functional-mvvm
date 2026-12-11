@@ -1,4 +1,4 @@
-#region License
+﻿#region License
 // MIT License
 
 // Copyright(c) 2020 Steven Leonard Powell
@@ -416,6 +416,8 @@ namespace FunctionalMVVM.Tests
 		public void RemovedItemsAreNoLongerTracked()
 		{
 			var t = new Basket();
+			// a calculated member isn't calculated, and doesn't listen to anything, until it's first read.
+			Assert.AreEqual(0.0, t.LinesTotal);
 			var line = new LineItem() { Price = 10.0 };
 			t.Lines.Add(line);
 			Assert.AreEqual(1, line.SubscriberCount);
@@ -477,6 +479,8 @@ namespace FunctionalMVVM.Tests
 		public void DisposeUnsubscribesFromItems()
 		{
 			var t = new Basket();
+			// a calculated member isn't calculated, and doesn't listen to anything, until it's first read.
+			Assert.AreEqual(0.0, t.LinesTotal);
 			var line = new LineItem() { Price = 10.0 };
 			t.Lines.Add(line);
 
@@ -762,6 +766,8 @@ namespace FunctionalMVVM.Tests
 		public void MovedItemsStayTracked()
 		{
 			var t = new Basket();
+			// a calculated member isn't calculated, and doesn't listen to anything, until it's first read.
+			Assert.AreEqual(0.0, t.LinesTotal);
 			var line = new LineItem() { Price = 1.0 };
 			t.Lines.Add(line);
 			t.Lines.Add(new LineItem() { Price = 2.0 });
@@ -776,6 +782,8 @@ namespace FunctionalMVVM.Tests
 		public void AnItemInTheCollectionTwiceIsTrackedUntilBothAreRemoved()
 		{
 			var t = new Basket();
+			// a calculated member isn't calculated, and doesn't listen to anything, until it's first read.
+			Assert.AreEqual(0.0, t.LinesTotal);
 			var line = new LineItem() { Price = 1.0 };
 			t.Lines.Add(line);
 			t.Lines.Add(line);
@@ -1076,6 +1084,9 @@ namespace FunctionalMVVM.Tests
 		public void ComputeStopsAfterDispose()
 		{
 			var t = new Account() { Title = "Savings" };
+			// a calculated member isn't calculated, and doesn't listen to anything, until it's first read.
+			Assert.AreEqual("Savings", t.Header);
+			Assert.AreEqual("No invoices", t.Status);
 			var invoice = new Invoice();
 			t.Invoices.Add(invoice);
 			t.Dispose();
@@ -1194,6 +1205,8 @@ namespace FunctionalMVVM.Tests
 		public void DisposeStopsRecalculation()
 		{
 			var t = new Order();
+			// a calculated member isn't calculated, and doesn't listen to anything, until it's first read.
+			Assert.AreEqual("light", t.Theme);
 			t.Dispose();
 			t.Settings.Theme = "dark";
 			t.Settings.RaiseAllChanged();

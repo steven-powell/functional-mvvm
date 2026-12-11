@@ -23,6 +23,7 @@
 #endregion
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -43,7 +44,48 @@ namespace FunctionalMVVM
 	public abstract class BaseViewModel : INotifyPropertyChanged, INotifyDataErrorInfo, IDisposable
 	{
 		/// <summary>Raised when the value of a property changes.</summary>
-		public event PropertyChangedEventHandler PropertyChanged;
+		public event PropertyChangedEventHandler PropertyChanged
+		{
+			add
+			{
+				// Define and Compute members wait to be read before they're calculated, but someone listening expects to be told when any of them
+				// changes, read or not. So they're all calculated now, before the handler goes on: it never saw them get their first values
+				// when that happened in the constructor either. The library's own listeners don't count: they only care about the members they've read.
+				var wake = value != null && !(value.Target is WeakPropertyChangedListener) && !(value.Target is IPropertyChangedTarget);
+				try
+				{
+					if (wake)
+					{
+						_listenedTo = true;
+						if (_dormant != null && _dormant.Count != 0)
+							WakeAll();
+					}
+				}
+				finally
+				{
+					PropertyChangedEventHandler seen, current = _propertyChanged;
+					do
+					{
+						seen = current;
+						current = Interlocked.CompareExchange(ref _propertyChanged, (PropertyChangedEventHandler)Delegate.Combine(seen, value), seen);
+					}
+					while (current != seen);
+				}
+			}
+			remove
+			{
+				PropertyChangedEventHandler seen, current = _propertyChanged;
+				do
+				{
+					seen = current;
+					current = Interlocked.CompareExchange(ref _propertyChanged, (PropertyChangedEventHandler)Delegate.Remove(seen, value), seen);
+				}
+				while (current != seen);
+			}
+		}
+		private PropertyChangedEventHandler _propertyChanged;
+		// true once anything outside the library has listened to PropertyChanged. From then on members are calculated as soon as they're defined.
+		private bool _listenedTo;
         /// <summary>Raised after a property, or the whole object when the name is empty, has been validated and has errors or has just lost them.</summary>
         public event EventHandler<DataErrorsChangedEventArgs> ErrorsChanged;
 
@@ -62,18 +104,47 @@ namespace FunctionalMVVM
 				recorder.Track(this, memberName);
 
 			object value;
-			if (_currentValues.TryGetValue(memberName, out value))
+			if (!_currentValues.TryGetValue(memberName, out value))
 			{
-				if (recorder != null)
-				{
-					var collection = value as INotifyCollectionChanged;
-					if (collection != null)
-						recorder.Track(collection);
-				}
-				return (T)value;
+				// nothing stored. Either it has never been set, or it's a Define or Compute member that hasn't been needed until now.
+				if (_dormant == null || _dormant.Count == 0 || !Wake(memberName) || !_currentValues.TryGetValue(memberName, out value))
+					return defaultValue;
+			}
+
+			if (recorder != null)
+			{
+				var collection = value as INotifyCollectionChanged;
+				if (collection != null)
+					recorder.Track(collection);
+			}
+			if (value is T typed)
+				return typed;
+			return ConvertStored<T>(value, memberName);
+		}
+
+		private static T ConvertStored<T>(object value, string memberName)
+		{
+			if (value == null)
+			{
+				if (default(T) == null)
+					return default;
 			}
 			else
-				return defaultValue;
+			{
+				try
+				{
+					// not a T as such, but something that unboxes to one: an int read as an enum, say.
+					return (T)value;
+				}
+				catch (InvalidCastException)
+				{
+				}
+			}
+
+			// the usual cause is a getter like "public double Price => Get(0)": the 0 makes it Get<int>, which works until a double is stored.
+			throw new InvalidCastException(
+				$"'{memberName}' holds {(value == null ? "null" : "a " + value.GetType().Name)} but its getter asked Get for a {typeof(T).Name}. " +
+				$"Give Get a default of the property's own type, such as Get(0.0) for a double, or name the type: Get<double>().");
 		}
 
 		/// <summary>
@@ -102,41 +173,46 @@ namespace FunctionalMVVM
 		/// </summary>
 		/// <param name="value"></param>
 		/// <param name="memberName"></param>
-		protected void Set(object value, [CallerMemberName] string memberName = null)
+		/// <returns>True when the value of the member changed, which is when PropertyChanged is raised for it. The first Set of a member is
+		///compared with the default its getter had been returning.</returns>
+		protected bool Set(object value, [CallerMemberName] string memberName = null)
 		{
 			// a Set made on another thread is brought over to the thread the view model belongs to.
 			if (_context != null && Environment.CurrentManagedThreadId != _threadId)
-				SendSet(value, memberName);
-			else
-				SetOnOwnThread(value, memberName);
+				return SendSet(value, memberName);
+			return SetOnOwnThread(value, memberName);
 		}
 
-		private void SendSet(object value, string memberName)
-			=> _context.Send(state => SetOnOwnThread(value, memberName), null);
-
-		private void SetOnOwnThread(object value, string memberName)
+		private bool SendSet(object value, string memberName)
 		{
-			Action<object> writer;
-			if (_writers.TryGetValue(memberName, out writer))
-				writer(value);
-			else
-				SetCore(value, memberName);
+			var changed = false;
+			_context.Send(state => changed = SetOnOwnThread(value, memberName), null);
+			return changed;
 		}
 
-		private void SetCore(object value, string memberName)
+		private bool SetOnOwnThread(object value, string memberName)
+		{
+			// a Define or Compute member that's assigned to before it has been read.
+			if (_dormant != null && _dormant.Count != 0)
+				Wake(memberName);
+
+			Func<object, bool> writer;
+			if (_writers.TryGetValue(memberName, out writer))
+				return writer(value);
+			return SetCore(value, memberName);
+		}
+
+		private bool SetCore(object value, string memberName)
 		{
 			var recorder = _recorder;
 			if (recorder == null)
-			{
-				StoreAndNotify(value, memberName);
-				return;
-			}
+				return StoreAndNotify(value, memberName);
 
 			// a Compute function is running and has set something. What the validation rules and PropertyChanged handlers read isn't part of that function.
 			_recorder = null;
 			try
 			{
-				StoreAndNotify(value, memberName);
+				return StoreAndNotify(value, memberName);
 			}
 			finally
 			{
@@ -144,42 +220,325 @@ namespace FunctionalMVVM
 			}
 		}
 
-		private void StoreAndNotify(object value, string memberName)
+		private bool StoreAndNotify(object value, string memberName)
 		{
 			object currentValue;
 			var hadValue = _currentValues.TryGetValue(memberName, out currentValue);
+			// nothing stored yet: what the property has been returning is its getter's default, so that's what the new value is compared with.
+			var comparable = hadValue || TryReadDefault(memberName, out currentValue);
 			_currentValues[memberName] = value;
 
 			// validate first so PropertyChanged handlers see up to date errors.
 			RunValidation(memberName);
 			RunValidation(string.Empty);
 
-			// a first Set always notifies: the getter was returning its default, which we can't compare against.
-			if (!hadValue || !Equals(value, currentValue))
-				NotifyChanged(memberName);
+			// when there's no getter to ask (a name that isn't a property, as on a DynamicViewModel) a first Set counts as a change.
+			if (comparable && Equals(value, currentValue))
+				return false;
+			NotifyChanged(memberName);
+			return true;
 		}
+
+		/// <summary>
+		/// Reads the property named <paramref name="memberName"/> through its getter. Used while nothing is stored for it, when that gives the getter's default.
+		/// </summary>
+		private bool TryReadDefault(string memberName, out object value)
+		{
+			value = null;
+			if (_getters == null)
+				_getters = _gettersByType.GetOrAdd(GetType(), type => new ConcurrentDictionary<string, Func<object, object>>());
+
+			Func<object, object> getter;
+			if (!_getters.TryGetValue(memberName, out getter))
+			{
+				getter = FindGetter(GetType(), memberName);
+				_getters[memberName] = getter;
+			}
+			if (getter == null)
+				return false;
+
+			try
+			{
+				value = getter(this);
+				return true;
+			}
+			catch (Exception)
+			{
+				// a getter that can't cope with there being no value yet. Not knowing the default is no reason for Set to fail.
+				return false;
+			}
+		}
+
+		private static Func<object, object> FindGetter(Type type, string memberName)
+		{
+			// class by class, so a property that hides one of a base class isn't ambiguous.
+			for (; type != null && type != typeof(object); type = type.BaseType)
+			{
+				var property = type.GetProperty(memberName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+				if (property == null)
+					continue;
+				var getter = property.GetGetMethod(true);
+				if (getter == null || property.GetIndexParameters().Length != 0)
+					return null;
+				return (Func<object, object>)_makeGetter.MakeGenericMethod(type, property.PropertyType).Invoke(null, new object[] { getter });
+			}
+			return null;
+		}
+
+		// a delegate straight to the getter: far quicker to call than going through reflection each time.
+		private static Func<object, object> MakeGetter<TOwner, TValue>(MethodInfo getter)
+		{
+			var typed = (Func<TOwner, TValue>)getter.CreateDelegate(typeof(Func<TOwner, TValue>));
+			return owner => typed((TOwner)owner);
+		}
+
+		private static readonly MethodInfo _makeGetter = typeof(BaseViewModel).GetMethod(nameof(MakeGetter), BindingFlags.Static | BindingFlags.NonPublic);
+		private static readonly ConcurrentDictionary<Type, ConcurrentDictionary<string, Func<object, object>>> _gettersByType = new ConcurrentDictionary<Type, ConcurrentDictionary<string, Func<object, object>>>();
+		// the getters of this view model's type, by property name. Shared by every instance of the type.
+		private ConcurrentDictionary<string, Func<object, object>> _getters;
 
 		/// <summary>
 		/// Invokes the PropertyChanged event for <paramref name="memberName"/>. Set does this already; it's here for members that don't go through Set.
 		/// </summary>
 		/// <param name="memberName"></param>
 		protected void RaisePropertyChanged([CallerMemberName] string memberName = null)
-			=> PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(memberName));
+			=> _propertyChanged?.Invoke(this, new PropertyChangedEventArgs(memberName));
 
 		/// <summary>
-		/// Called after PropertyChanged has been raised because the stored value of <paramref name="memberName"/> changed.
+		/// Called after PropertyChanged has been raised because the value of <paramref name="memberName"/> changed, whether it was Set or recalculated by a Define or Compute.
+		/// Override it to act on changes without subscribing to the view model's own event. It isn't called for RaisePropertyChanged.
 		/// </summary>
-		private protected virtual void OnValueChanged(string memberName) { }
+		/// <param name="memberName"></param>
+		protected virtual void OnValueChanged(string memberName) { }
+
+		/// <summary>
+		/// Recalculates the Define or Compute member named <paramref name="memberName"/>. It's for a calculation that reads something which can't be tracked,
+		/// such as a field or a property of an object that doesn't raise PropertyChanged: call it when that changes.
+		/// </summary>
+		/// <param name="memberName"></param>
+		protected void Recalculate(string memberName)
+		{
+			if (memberName == null)
+				throw new ArgumentNullException(nameof(memberName));
+
+			var found = false;
+			for (var i = 0; i < _definitions.Count; i++)
+			{
+				var definition = _definitions[i];
+				if (definition.MemberName != memberName)
+					continue;
+				found = true;
+
+				// one that hasn't been calculated yet will read the latest values when it is.
+				if (!IsDormant(definition))
+					definition.Recalculate();
+			}
+			if (!found)
+				throw new ArgumentException($"'{memberName}' has no Define or Compute to recalculate.", nameof(memberName));
+		}
+
+		/// <summary>
+		/// Version of Recalculate that takes the member as an expression, such as () => Border.
+		/// </summary>
+		protected void Recalculate<T>(Expression<Func<T>> property)
+			=> Recalculate(GetMemberName(property));
 
 		/// <summary>
 		/// The names of the members that currently have a stored value.
 		/// </summary>
-		private protected IEnumerable<string> ValueNames => _currentValues.Keys;
+		private protected IEnumerable<string> ValueNames
+		{
+			get
+			{
+				if (_dormant != null && _dormant.Count != 0)
+					WakeAll();
+				return _currentValues.Keys;
+			}
+		}
 
+		// A Define or Compute member isn't calculated, and doesn't listen to anything, until its value is needed: when it's first read or assigned to,
+		// or when something starts listening to PropertyChanged. A list of a thousand rows with ten calculated texts each only pays for the rows that get shown.
+
+		private bool IsDormant(Definition definition)
+		{
+			Definition dormant;
+			return _dormant != null && definition.MemberName != null && _dormant.TryGetValue(definition.MemberName, out dormant) && dormant == definition;
+		}
+
+		private bool Wake(string memberName)
+		{
+			Definition definition;
+			if (!_dormant.TryGetValue(memberName, out definition))
+				return false;
+
+			// taken out first, so a calculation that reads its own member gets the default rather than going round again.
+			_dormant.Remove(memberName);
+			definition.Wake();
+			return true;
+		}
+
+		private void WakeAll()
+		{
+			if (_context != null && Environment.CurrentManagedThreadId != _threadId)
+			{
+				_context.Send(state => ((BaseViewModel)state).WakeAll(), this);
+				return;
+			}
+
+			// in the order they were defined. Waking one can wake others that it reads.
+			var all = new Definition[_dormant.Count];
+			_dormant.Values.CopyTo(all, 0);
+			foreach (var definition in all)
+				if (IsDormant(definition))
+					Wake(definition.MemberName);
+		}
+
+		/// <summary>
+		/// Gets the command of the property named <paramref name="memberName"/>, making it from <paramref name="execute"/> the first time. Every read after that returns the same command,
+		/// so a command can be declared in one line: <c>public ActionCommand Save => Command(DoSave);</c>
+		/// </summary>
+		/// <param name="execute">What the command does.</param>
+		/// <param name="canExecute">Says whether the command can be used at the moment. Leave it out for a command that always can.</param>
+		/// <param name="memberName"></param>
+		protected ActionCommand Command(Action execute, Func<bool> canExecute = null, [CallerMemberName] string memberName = null)
+		{
+			object command;
+			if (_commands == null)
+				_commands = new Dictionary<string, object>();
+			if (!_commands.TryGetValue(memberName, out command))
+			{
+				command = new ActionCommand(execute, canExecute);
+				_commands[memberName] = command;
+			}
+			return (ActionCommand)command;
+		}
+
+		/// <summary>
+		/// Version of the Command method for a method that takes the command's parameter. The type has to be given, since C# can't work it out from a method name:
+		/// <c>public ActionCommand&lt;int&gt; Remove => Command&lt;int&gt;(RemoveAt);</c>
+		/// </summary>
+		/// <param name="execute">What the command does with its parameter.</param>
+		/// <param name="canExecute">Says whether the command can be used at the moment with a given parameter. Leave it out for a command that always can.</param>
+		/// <param name="memberName"></param>
+		protected ActionCommand<T> Command<T>(Action<T> execute, Func<T, bool> canExecute = null, [CallerMemberName] string memberName = null)
+		{
+			object command;
+			if (_commands == null)
+				_commands = new Dictionary<string, object>();
+			if (!_commands.TryGetValue(memberName, out command))
+			{
+				command = new ActionCommand<T>(execute, canExecute);
+				_commands[memberName] = command;
+			}
+			return (ActionCommand<T>)command;
+		}
 		private void NotifyChanged(string memberName)
 		{
-			PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(memberName));
+			_propertyChanged?.Invoke(this, new PropertyChangedEventArgs(memberName));
+			if (_watchers != null)
+			{
+				Action watchers;
+				if (_watchers.TryGetValue(memberName, out watchers))
+					watchers();
+			}
 			OnValueChanged(memberName);
+		}
+
+		// an assignment to a writable member was refused: the value is the same, but whoever assigned it needs to read it again.
+		private void NotifyRefused(string memberName)
+		{
+			_propertyChanged?.Invoke(this, new PropertyChangedEventArgs(memberName));
+			OnValueChanged(memberName);
+		}
+
+		/// <summary>
+		/// Runs <paramref name="action"/> whenever the value of this view model's property named <paramref name="memberName"/> changes, whether it was Set or recalculated.
+		/// It does what the When that takes an expression does for a single property, without the cost of an expression: nothing is built or tracked, the action is simply called when
+		/// that property changes. Unlike that When it isn't held back by DeferRecalculation.
+		/// </summary>
+		/// <param name="memberName"></param>
+		/// <param name="action"></param>
+		/// <param name="runNow">True to also run <paramref name="action"/> straight away.</param>
+		/// <returns>Dispose this to stop. Disposing the view model stops it too.</returns>
+		protected IDisposable When(string memberName, Action action, bool runNow = false)
+		{
+			if (memberName == null)
+				throw new ArgumentNullException(nameof(memberName));
+			if (action == null)
+				throw new ArgumentNullException(nameof(action));
+
+			// a calculated member has to be calculated before it can be seen to change.
+			if (_dormant != null && _dormant.Count != 0)
+				Wake(memberName);
+
+			if (_watchers == null)
+				_watchers = new Dictionary<string, Action>();
+			Action watchers;
+			_watchers.TryGetValue(memberName, out watchers);
+			_watchers[memberName] = watchers + action;
+
+			if (runNow)
+			{
+				// what the action reads isn't part of any Compute function that happens to be running.
+				var recorder = _recorder;
+				_recorder = null;
+				try
+				{
+					action();
+				}
+				finally
+				{
+					_recorder = recorder;
+				}
+			}
+			return new Watch(this, memberName, action);
+		}
+
+		/// <summary>
+		/// Version of the When that takes a property name which passes the new value to <paramref name="action"/>. The type has to match the property's:
+		/// <c>When&lt;Customer&gt;(nameof(SelectedCustomer), customer => LoadOrders(customer));</c>
+		/// </summary>
+		protected IDisposable When<T>(string memberName, Action<T> action, bool runNow = false)
+		{
+			if (action == null)
+				throw new ArgumentNullException(nameof(action));
+			return When(memberName, () => action(ReadMember<T>(memberName)), runNow);
+		}
+
+		private T ReadMember<T>(string memberName)
+		{
+			object value;
+			if (!_currentValues.TryGetValue(memberName, out value) && !TryReadDefault(memberName, out value))
+				return default;
+			if (value is T typed)
+				return typed;
+			return ConvertStored<T>(value, memberName);
+		}
+
+		private sealed class Watch : IDisposable
+		{
+			public Watch(BaseViewModel owner, string memberName, Action action)
+			{
+				_owner = owner;
+				_memberName = memberName;
+				_action = action;
+			}
+
+			public void Dispose()
+			{
+				Action watchers;
+				if (_owner._watchers == null || !_owner._watchers.TryGetValue(_memberName, out watchers))
+					return;
+				watchers -= _action;
+				if (watchers == null)
+					_owner._watchers.Remove(_memberName);
+				else
+					_owner._watchers[_memberName] = watchers;
+			}
+
+			private readonly BaseViewModel _owner;
+			private readonly string _memberName;
+			private readonly Action _action;
 		}
 
 		/// <summary>
@@ -341,7 +700,7 @@ namespace FunctionalMVVM
 			{
 				_reaction.IsStopped = true;
 				_reaction.Unsubscribe();
-				_owner._disposeActions.Remove(_reaction.Unsubscribe);
+				_owner._definitions.Remove(_reaction);
 			}
 
 			private readonly BaseViewModel _owner;
@@ -364,12 +723,23 @@ namespace FunctionalMVVM
 
 		private void Start<T>(Definition<T> definition)
 		{
-			_disposeActions.Add(definition.Unsubscribe);
+			_definitions.Add(definition);
 			if (definition.IsWritable)
 				_writers[definition.MemberName] = definition.Write;
 
-			// set initial value, even when no dependencies were found.
-			definition.RecalculateNow();
+			// a When has to be watching from the start, and so does a member that's being watched or belongs to a view model that's being listened to.
+			if (definition.MemberName == null || _listenedTo || (_watchers != null && _watchers.ContainsKey(definition.MemberName)))
+			{
+				definition.Wake();
+				return;
+			}
+
+			// otherwise the first calculation waits until the value is needed.
+			if (_dormant == null)
+				_dormant = new Dictionary<string, Definition>();
+			else
+				Wake(definition.MemberName);
+			_dormant[definition.MemberName] = definition;
 		}
 
 		/// <summary>
@@ -387,7 +757,6 @@ namespace FunctionalMVVM
 			{
 				Owner = owner;
 				MemberName = memberName;
-				_itemHandler = new WeakPropertyChangedListener(this, null).Handler;
 			}
 
 			public readonly string MemberName;
@@ -401,6 +770,8 @@ namespace FunctionalMVVM
 			/// <summary>Recalculates, unless recalculation is being held back, in which case it happens when that ends.</summary>
 			public abstract void Recalculate();
 			public abstract void RecalculateNow();
+			/// <summary>Calculates for the first time.</summary>
+			public abstract void Wake();
 
 			// a property of a collection item changed.
 			void IPropertyChangedTarget.OnPropertyChanged(object sender, PropertyChangedEventArgs e) => Recalculate();
@@ -423,8 +794,10 @@ namespace FunctionalMVVM
 
 			protected void EndUpdate()
 			{
-				if (_liveObjects != _objects.Count)
+				if (_objects != null && _liveObjects != _objects.Count)
 				{
+					if (_stale == null)
+						_stale = new List<object>();
 					foreach (var pair in _objects)
 						if (pair.Value.Generation != _generation)
 							_stale.Add(pair.Key);
@@ -436,8 +809,10 @@ namespace FunctionalMVVM
 					_stale.Clear();
 				}
 
-				if (_liveCollections != _collections.Count)
+				if (_collections != null && _liveCollections != _collections.Count)
 				{
+					if (_stale == null)
+						_stale = new List<object>();
 					foreach (var pair in _collections)
 						if (pair.Value.Generation != _generation)
 							_stale.Add(pair.Key);
@@ -453,6 +828,8 @@ namespace FunctionalMVVM
 			public void Track(INotifyPropertyChanged notifier, string name)
 			{
 				ObjectSubscription subscription;
+				if (_objects == null)
+					_objects = new Dictionary<object, ObjectSubscription>(ReferenceComparer.Instance);
 				if (!_objects.TryGetValue(notifier, out subscription))
 				{
 					subscription = new ObjectSubscription(this, notifier);
@@ -470,6 +847,8 @@ namespace FunctionalMVVM
 			public void Track(INotifyCollectionChanged collection)
 			{
 				CollectionSubscription subscription;
+				if (_collections == null)
+					_collections = new Dictionary<object, CollectionSubscription>(ReferenceComparer.Instance);
 				if (!_collections.TryGetValue(collection, out subscription))
 				{
 					subscription = new CollectionSubscription(this, collection);
@@ -484,12 +863,18 @@ namespace FunctionalMVVM
 
 			public void Unsubscribe()
 			{
-				foreach (var subscription in _objects.Values)
-					subscription.Unsubscribe();
-				_objects.Clear();
-				foreach (var subscription in _collections.Values)
-					subscription.Unsubscribe();
-				_collections.Clear();
+				if (_objects != null)
+				{
+					foreach (var subscription in _objects.Values)
+						subscription.Unsubscribe();
+					_objects.Clear();
+				}
+				if (_collections != null)
+				{
+					foreach (var subscription in _collections.Values)
+						subscription.Unsubscribe();
+					_collections.Clear();
+				}
 			}
 
 			/// <summary>
@@ -501,9 +886,18 @@ namespace FunctionalMVVM
 				{
 					_definition = definition;
 					_notifier = notifier;
-					_handler = new WeakPropertyChangedListener(this, notifier).Handler;
+
+					// a weak listener is there so the notifier doesn't keep the view model alive. The view model's own properties are the usual
+					// thing to depend on, and it can't outlive itself, so those are spared the cost of one.
+					if (ReferenceEquals(notifier, definition.Owner))
+						_handler = OnOwnerPropertyChanged;
+					else
+						_handler = new WeakPropertyChangedListener(this, notifier).Handler;
 					_notifier.PropertyChanged += _handler;
 				}
+
+				private void OnOwnerPropertyChanged(object sender, PropertyChangedEventArgs e)
+					=> ((IPropertyChangedTarget)this).OnPropertyChanged(sender, e);
 
 				public int Generation;
 
@@ -635,7 +1029,7 @@ namespace FunctionalMVVM
 						else
 						{
 							_items.Add(item, 1);
-							item.PropertyChanged += _definition._itemHandler;
+							item.PropertyChanged += _definition.ItemHandler;
 						}
 					}
 				}
@@ -653,7 +1047,7 @@ namespace FunctionalMVVM
 						else
 						{
 							_items.Remove(element);
-							((INotifyPropertyChanged)element).PropertyChanged -= _definition._itemHandler;
+							((INotifyPropertyChanged)element).PropertyChanged -= _definition.ItemHandler;
 						}
 					}
 				}
@@ -661,7 +1055,7 @@ namespace FunctionalMVVM
 				private void RemoveAllItems()
 				{
 					foreach (var item in _items.Keys)
-						((INotifyPropertyChanged)item).PropertyChanged -= _definition._itemHandler;
+						((INotifyPropertyChanged)item).PropertyChanged -= _definition.ItemHandler;
 					_items.Clear();
 				}
 
@@ -671,10 +1065,12 @@ namespace FunctionalMVVM
 				private readonly Dictionary<object, int> _items = new Dictionary<object, int>(ReferenceComparer.Instance);
 			}
 
-			private readonly PropertyChangedEventHandler _itemHandler;
-			private readonly Dictionary<object, ObjectSubscription> _objects = new Dictionary<object, ObjectSubscription>(ReferenceComparer.Instance);
-			private readonly Dictionary<object, CollectionSubscription> _collections = new Dictionary<object, CollectionSubscription>(ReferenceComparer.Instance);
-			private readonly List<object> _stale = new List<object>();
+			// one handler shared by every collection item. Like the rest of these it's only made when it's needed: most definitions never use a collection.
+			private PropertyChangedEventHandler ItemHandler => _itemHandler ?? (_itemHandler = new WeakPropertyChangedListener(this, null).Handler);
+			private PropertyChangedEventHandler _itemHandler;
+			private Dictionary<object, ObjectSubscription> _objects;
+			private Dictionary<object, CollectionSubscription> _collections;
+			private List<object> _stale;
 			private int _generation;
 			private int _liveObjects;
 			private int _liveCollections;
@@ -745,18 +1141,30 @@ namespace FunctionalMVVM
 				Apply(value);
 			}
 
+			public sealed override void Wake()
+			{
+				if (!Owner.disposedValue)
+					RecalculateNow();
+				else if (MemberName != null && !IsStopped)
+				{
+					// nothing is listened to after Dispose, but a member read for the first time should still have its value.
+					Owner.SetCore(Calculate(), MemberName);
+				}
+			}
+
 			/// <summary>What to do with a newly calculated value. Normally it becomes the value of the member.</summary>
 			protected virtual void Apply(T value) => Owner.SetCore(value, MemberName);
 
 			/// <summary>
 			/// Called in place of Set when the member is assigned to.
 			/// </summary>
-			public void Write(object written)
+			/// <returns>True when the value of the member changed.</returns>
+			public bool Write(object written)
 			{
 				if (_writing)
 				{
 					// the write back function assigned to its own member. The recalculation that follows decides the value.
-					return;
+					return false;
 				}
 
 				object before;
@@ -782,8 +1190,11 @@ namespace FunctionalMVVM
 				// value (a text box, say) is still showing what was written and needs telling to read the member again.
 				object after;
 				Owner._currentValues.TryGetValue(MemberName, out after);
-				if (Equals(before, after) && !Equals(after, written))
-					Owner.NotifyChanged(MemberName);
+				if (!Equals(before, after))
+					return true;
+				if (!Equals(after, written))
+					Owner.NotifyRefused(MemberName);
+				return false;
 			}
 
 			private readonly Action<T> _writeBack;
@@ -1064,12 +1475,18 @@ namespace FunctionalMVVM
 		private Dictionary<string, List<Func<object>>> _validationRules = new Dictionary<string, List<Func<object>>>();
 		private Dictionary<string, List<object>> _errors = new Dictionary<string, List<object>>();
 		private Dictionary<string, object> _currentValues = new Dictionary<string, object>();
-		private Dictionary<string, Action<object>> _writers = new Dictionary<string, Action<object>>();
+		private Dictionary<string, Func<object, bool>> _writers = new Dictionary<string, Func<object, bool>>();
+		// the Define and Compute members that haven't been calculated yet, by name.
+		// the commands made by the Command method, by the name of their property.
+		private Dictionary<string, object> _commands;
+		// the actions of the Whens that name a property, by that name.
+		private Dictionary<string, Action> _watchers;
+		private Dictionary<string, Definition> _dormant;
 		// the thread the view model was created on and the way back to it, when that thread has one (a user interface thread does).
 		private readonly SynchronizationContext _context = SynchronizationContext.Current;
 		private readonly int _threadId = Environment.CurrentManagedThreadId;
 		#region IDisposable
-		private List<Action> _disposeActions = new List<Action>();
+		private List<Definition> _definitions = new List<Definition>();
 		private bool disposedValue;
 
 		/// <summary>
@@ -1082,9 +1499,9 @@ namespace FunctionalMVVM
 				if (disposing)
 				{
 					// TODO: dispose managed state (managed objects)
-					foreach(var action in _disposeActions)
-						action();
-					_disposeActions.Clear();					
+					foreach (var definition in _definitions)
+						definition.Unsubscribe();
+					_watchers = null;					
 				}
 				disposedValue = true;
 			}
