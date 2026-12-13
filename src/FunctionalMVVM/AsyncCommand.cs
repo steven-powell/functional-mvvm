@@ -61,11 +61,13 @@ namespace FunctionalMVVM
 		/// Runs the command. The task ends when the run does, and carries any exception from it.
 		/// Does nothing when a run is still going, unless the command allows more than one at a time.
 		/// </summary>
-		public Task ExecuteAsync()
+		/// <returns>True when the command ran, false when it was skipped because a run was still going.</returns>
+		public async Task<bool> ExecuteAsync()
 		{
 			if (!_allowConcurrent && _running > 0)
-				return Task.CompletedTask;
-			return Run(_execute);
+				return false;
+			await Run(_execute);
+			return true;
 		}
 
 		/// <summary>Tells whatever the command is bound to, a button say, to ask <see cref="CanExecute()"/> again.</summary>
@@ -144,11 +146,13 @@ namespace FunctionalMVVM
 		/// Runs the command with <paramref name="parameter"/>. The task ends when the run does, and carries any exception from it.
 		/// Does nothing when a run is still going, unless the command allows more than one at a time.
 		/// </summary>
-		public Task ExecuteAsync(T parameter)
+		/// <returns>True when the command ran, false when it was skipped because a run was still going.</returns>
+		public async Task<bool> ExecuteAsync(T parameter)
 		{
 			if (!_allowConcurrent && _running > 0)
-				return Task.CompletedTask;
-			return Run(parameter);
+				return false;
+			await Run(parameter);
+			return true;
 		}
 
 		/// <summary>Tells whatever the command is bound to, a button say, to ask <see cref="CanExecute(T)"/> again.</summary>

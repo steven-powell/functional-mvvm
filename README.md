@@ -248,7 +248,7 @@ public AsyncCommand Stop => Command(StopAsync, allowConcurrent: true);
 ```
 While a run is still going the command can't be used, so a button bound to it is disabled and a second press doesn't start the work twice. `allowConcurrent: true` turns that off, for a command like Stop that has to stay pressable. IsRunning is true during a run and raises PropertyChanged, so a progress indicator can bind to `Download.IsRunning`.
 
-An exception from the method is thrown on the thread the command was invoked from, which for a button is the UI thread, as one from an ordinary command would be. Calling `ExecuteAsync()` yourself returns the task instead, so the exception goes to whoever awaits it. The classes can be used on their own too, `new AsyncCommand(DownloadAsync)`.
+An exception from the method is thrown on the thread the command was invoked from, which for a button is the UI thread, as one from an ordinary command would be. Calling `ExecuteAsync()` yourself returns the task instead, so the exception goes to whoever awaits it. The task's result is true when the command ran and false when it was skipped because a run was still going. The classes can be used on their own too, `new AsyncCommand(DownloadAsync)`.
 
 ## Validation
 BaseViewModel implements INotifyDataErrorInfo. Validation rules are functions that return an error (a message or any other object), or null when the state is valid:

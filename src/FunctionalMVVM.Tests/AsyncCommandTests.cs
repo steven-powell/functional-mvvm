@@ -98,16 +98,31 @@ namespace FunctionalMVVM.Tests
 			((ICommand)vm.Download).Execute(null);
 
 			Assert.AreEqual(1, vm.Runs.Count);
+			// the skipped one is finished already, and says that it didn't run.
 			Assert.IsTrue(second.IsCompleted);
+			Assert.IsFalse(await second);
 
 			vm.Runs[0].SetResult(true);
-			await first;
+			Assert.IsTrue(await first);
 
 			// and once it has finished it can be run again.
 			var third = vm.Download.ExecuteAsync();
 			Assert.AreEqual(2, vm.Runs.Count);
 			vm.Runs[1].SetResult(true);
-			await third;
+			Assert.IsTrue(await third);
+		}
+
+		[TestMethod]
+		public async Task ExecuteAsyncSaysWhetherACommandWithAParameterRan()
+		{
+			var vm = new Downloader();
+
+			var first = vm.Fetch.ExecuteAsync("a.png");
+			Assert.IsFalse(await vm.Fetch.ExecuteAsync("b.png"));
+
+			vm.Runs[0].SetResult(true);
+			Assert.IsTrue(await first);
+			CollectionAssert.AreEqual(new[] { "a.png" }, vm.Fetched);
 		}
 
 		[TestMethod]
@@ -148,7 +163,7 @@ namespace FunctionalMVVM.Tests
 			Assert.IsTrue(vm.Stop.IsRunning);
 
 			vm.Runs[1].SetResult(true);
-			await second;
+			Assert.IsTrue(await second);
 			Assert.IsFalse(vm.Stop.IsRunning);
 			Assert.AreEqual(2, vm.Stops);
 
